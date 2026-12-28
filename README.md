@@ -21,7 +21,7 @@ The tool has no AI inside it. Claims and replies are found with keyword matching
 
 ## What you need
 
-- Python 3.7 or newer. The code was tested only with Python 3.14 on Windows, not on older Python versions or on macOS/Linux.
+- Python 3.7 or newer. The code should need Python 3.7+, but it has only been tested on Python 3.14 on Windows. It has not been tested on older Python versions or on macOS/Linux.
 - An internet connection and a public GitHub issue link like `https://github.com/owner/repo/issues/42`.
 - Optional: a GitHub token for higher GitHub API limits.
 
@@ -115,7 +115,7 @@ export GITHUB_TOKEN=YOUR_TOKEN_HERE
 python3 issue_checker.py https://github.com/microsoft/vscode/issues/354510
 ```
 
-The tool reads the token from the environment only. It never prints the token. If GitHub rejects the token, the tool prints a 401 message that tells you to check `GITHUB_TOKEN` without showing its value. The tool makes only read-only `GET` requests. The test runs recorded for this guide did not use a real token.
+The tool reads the token from the environment only. It never prints the token. If GitHub rejects the token, the tool prints a 401 message that tells you to check `GITHUB_TOKEN` without showing its value. The tool makes only read-only `GET` requests. No real token was used in the test runs recorded for this guide.
 
 ## Run the tests
 
@@ -125,21 +125,34 @@ From the folder that contains both `issue_checker.py` and `test_issue_checker.py
 python -m unittest -v test_issue_checker.py
 ```
 
-On macOS or Linux, use `python3` instead of `python` if needed.
+On macOS or Linux, use `python3` instead of `python` if needed (not tested here).
 
-The 7 tests are offline. They do not call GitHub and do not need a token. They use made-up comments for:
+There are 15 offline tests. They use made-up data and fake API calls, so they do not contact GitHub and do not need a token. These tests were run on Python 3.14 on Windows only.
 
-- a recent work claim
-- an old claim with no later maintainer reply
-- an old claim with a later maintainer reply
-- bot comments that should be ignored
-- soft interest that should not count as a claim
-- missing comment data
-- a failed second page during paginated reading (the same helper is used for comments and timeline)
+Comment tests (7):
 
-You should see `Ran 7 tests` and `OK`.
+- a recent work claim gives `Probably taken`
+- an old claim with no later maintainer reply gives `Not sure`
+- an old claim with a later maintainer reply gives `Probably taken`
+- bot comments are ignored for claims and maintainer replies
+- soft interest such as “This looks interesting” is not a claim
+- missing comment data gives `Not sure`
+- a failed second page during paginated reading stops the check with an error
 
-These tests cover comment handling and one paginated-page failure only. The rest of the tool was checked by hand with real links; it does not yet have automated tests for every verdict or failure case.
+Safety and link tests (8):
+
+- a failed timeline request gives `Not sure` with a suggested comment and never `Looks free`
+- a failed comment request does the same
+- missing issue data (for example, no `locked` field) blocks `Looks free`
+- unreadable comment data blocks `Looks free`
+- an assignee gives `Taken` before a recent claim is considered; the timeline and comments are not read
+- a wrong link or a pull request link is rejected
+- a rate limit error with a reset time prints that time and mentions `GITHUB_TOKEN`
+- a rate limit error with a `Retry-After` time prints how many seconds to wait
+
+You should see `Ran 15 tests` and `OK`.
+
+The tests still do not cover every branch. For example, token handling, successful multi-page reading, and some HTTP errors such as 404 and 401 are not covered by this test file yet. Live runs with real links are separate from this test file.
 
 ## Verdicts
 
