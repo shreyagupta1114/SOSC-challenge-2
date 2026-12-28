@@ -1,7 +1,7 @@
 """Check whether a GitHub issue is free to work on.
 
-Step 1: validate the link and fetch the issue from GitHub.
-Verdict rules are added in later steps.
+Step 2: check closed issues, archived repositories and assignees.
+Comments, linked pull requests and the final verdict rules come in later steps.
 """
 
 import json
@@ -19,6 +19,12 @@ OWNER_PATTERN = re.compile(r"[A-Za-z0-9-]+")
 REPO_PATTERN = re.compile(r"[A-Za-z0-9._-]+")
 NUMBER_PATTERN = re.compile(r"[0-9]+")
 LINK_EXAMPLE = "https://github.com/owner/repo/issues/42"
+
+DONT_START_NEXT_STEP = "Find another open issue in an active public repository."
+TAKEN_NEXT_STEP = (
+    "Do not start work unless a maintainer says the issue is free. "
+    "Look for another issue."
+)
 
 
 class LinkError(Exception):
@@ -112,6 +118,15 @@ def rate_limit_message(error):
     )
 
 
+def fetch_repo(owner, repo):
+    """Fetch the repository so we can check whether it is archived or private."""
+    path = f"/repos/{quote(owner, safe='')}/{quote(repo, safe='')}"
+    repository = github_get(path)
+    if not isinstance(repository, dict):
+        raise GitHubError("GitHub sent an unexpected answer instead of a repository.")
+    return repository
+
+
 def fetch_issue(owner, repo, number):
     """Fetch one issue. A pull request is rejected because it is not an issue."""
     path = f"/repos/{quote(owner, safe='')}/{quote(repo, safe='')}/issues/{number}"
@@ -126,16 +141,117 @@ def fetch_issue(owner, repo, number):
     return issue
 
 
-def show_issue(owner, repo, issue):
-    """Print the basic facts fetched in step 1. No verdict yet."""
-    assignees = issue.get("assignees") or []
-    names = [person.get("login", "unknown") for person in assignees]
+def assignee_names(issue):
+    """Return assigned usernames, or None if the assignee data is unusable."""
+    assignees = issue.get("assignees")
+    if not isinstance(assignees, list):
+        return None
+    names = []
+    for person in assignees:
+        login = person.get("login") if isinstance(person, dict) else None
+        names.append(login if isinstance(login, str) else "someone")
+    return names
+
+
+def closed_reason_text(issue):
+    """Describe why an issue is closed, when GitHub gives a known reason."""
+    reason = issue.get("state_reason")
+    if reason == "completed":
+        return "The issue is closed as completed."
+    if reason == "not_planned":
+        return "The issue is closed as not planned."
+    if reason == "duplicate":
+        return "The issue is closed as a duplicate."
+    return "The issue is closed."
+
+
+def basic_verdict(repository, issue):
+    """Return (verdict, reasons, next_step), or None if more checks are needed."""
+    if issue.get("state") == "closed":
+        return ("Don't start", [closed_reason_text(issue)], DONT_START_NEXT_STEP)
+
+    if repository.get("archived") is True:
+        reason = "The repository is archived, so it is read-only and not accepting work."
+        return ("Don't start", [reason], DONT_START_NEXT_STEP)
+
+    if repository.get("private") is True:
+        reason = "The repository is private, so this is not a public opportunity."
+        return ("Don't start", [reason], DONT_START_NEXT_STEP)
+
+    names = assignee_names(issue) or []
+    if names:
+        people = [f"@{name}" for name in names if name != "someone"]
+        if people:
+            reason = f"Assigned to {', '.join(people)}."
+        else:
+            reason = "Someone is assigned to this issue."
+        return ("Taken", [reason], TAKEN_NEXT_STEP)
+
+    return None
+
+
+def basic_gaps(repository, issue):
+    """List missing facts that stop us from saying these basic checks passed."""
+    gaps = []
+    if issue.get("state") not in ("open", "closed"):
+        gaps.append("The issue state is missing or not recognised.")
+    if not isinstance(repository.get("archived"), bool):
+        gaps.append("The repository's archived status is missing or not recognised.")
+    if not isinstance(repository.get("private"), bool):
+        gaps.append("The repository's private status is missing or not recognised.")
+    if assignee_names(issue) is None:
+        gaps.append("The assignee list is missing or not recognised.")
+    return gaps
+
+
+def show_issue(owner, repo, issue, repository):
+    """Print the basic facts this step checks."""
+    names = assignee_names(issue)
+    if names is None:
+        assignees_text = "unknown"
+    elif names:
+        assignees_text = ", ".join(names)
+    else:
+        assignees_text = "none"
+
+    archived = repository.get("archived")
+    if archived is True:
+        archived_text = "yes"
+    elif archived is False:
+        archived_text = "no"
+    else:
+        archived_text = "unknown"
+
     print(f"Repository: {owner}/{repo}")
     print(f"Issue: #{issue.get('number', '?')} - {issue.get('title', '(no title)')}")
     print(f"State: {issue.get('state', 'unknown')}")
-    print(f"Assignees: {', '.join(names) if names else 'none'}")
+    print(f"Archived: {archived_text}")
+    print(f"Assignees: {assignees_text}")
     print(f"Comments: {issue.get('comments', 'unknown')}")
-    print("Verdict: not added yet (step 1 only)")
+
+
+def show_result(verdict, reasons, next_step):
+    """Print a verdict that the basic checks have already settled."""
+    print()
+    print(f"Verdict: {verdict}")
+    print("Reasons:")
+    for reason in reasons:
+        print(f"- {reason}")
+    print(f"Next step: {next_step}")
+
+
+def show_incomplete(gaps):
+    """Say clearly that the tool cannot give a final answer yet."""
+    print()
+    print("Verdict: Checks are incomplete")
+    print("Reasons:")
+    for gap in gaps:
+        print(f"- {gap}")
+    print("- Comments and linked pull requests have not been checked yet.")
+    print(
+        "Next step: Do not treat this issue as free yet. "
+        "Wait for the remaining checks or check the issue page yourself."
+    )
 
 
 def main():
@@ -144,11 +260,18 @@ def main():
         return 2
     try:
         owner, repo, number = parse_issue_url(sys.argv[1])
+        repository = fetch_repo(owner, repo)
         issue = fetch_issue(owner, repo, number)
     except (LinkError, GitHubError) as error:
         print(f"Error: {error}")
         return 1
-    show_issue(owner, repo, issue)
+
+    show_issue(owner, repo, issue, repository)
+    result = basic_verdict(repository, issue)
+    if result is not None:
+        show_result(*result)
+    else:
+        show_incomplete(basic_gaps(repository, issue))
     return 0
 
 
