@@ -1,7 +1,7 @@
 """Check whether a GitHub issue is free to work on.
 
-Step 2: check closed issues, archived repositories and assignees.
-Comments, linked pull requests and the final verdict rules come in later steps.
+Step 3: read all timeline pages and check linked pull requests.
+Comments and the remaining verdict rules come in later steps.
 """
 
 import json
@@ -18,12 +18,22 @@ API_ROOT = "https://api.github.com"
 OWNER_PATTERN = re.compile(r"[A-Za-z0-9-]+")
 REPO_PATTERN = re.compile(r"[A-Za-z0-9._-]+")
 NUMBER_PATTERN = re.compile(r"[0-9]+")
+NEXT_LINK_PATTERN = re.compile(r'<([^>]+)>\s*;\s*rel="next"')
 LINK_EXAMPLE = "https://github.com/owner/repo/issues/42"
 
 DONT_START_NEXT_STEP = "Find another open issue in an active public repository."
 TAKEN_NEXT_STEP = (
     "Do not start work unless a maintainer says the issue is free. "
     "Look for another issue."
+)
+PUBLIC_ONLY_NEXT_STEP = "Use an issue in a public repository."
+PR_NOT_SURE_NEXT_STEP = (
+    "Read the pull request discussion, then ask a maintainer before starting. "
+    "Also check the Development section on the issue page."
+)
+TIMELINE_ERROR_NEXT_STEP = (
+    "Try again later, or check the issue page yourself and ask a maintainer "
+    "before starting."
 )
 
 
@@ -59,7 +69,13 @@ def parse_issue_url(url):
 
 
 def github_get(path):
-    """Make one GET request to GitHub and return the decoded JSON."""
+    """Make one GET request to a GitHub API path and return the JSON."""
+    data, _ = github_get_page(API_ROOT + path)
+    return data
+
+
+def github_get_page(url):
+    """Make one GET request to a full GitHub API URL and return data and headers."""
     headers = {
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
@@ -69,10 +85,10 @@ def github_get(path):
     if token:
         headers["Authorization"] = f"Bearer {token}"
 
-    request = Request(API_ROOT + path, headers=headers)
+    request = Request(url, headers=headers)
     try:
         with urlopen(request, timeout=15) as response:
-            return json.load(response)
+            return json.load(response), response.headers
     except HTTPError as error:
         raise GitHubError(http_error_message(error)) from None
     except URLError as error:
@@ -118,8 +134,35 @@ def rate_limit_message(error):
     )
 
 
+def next_page_url(headers):
+    """Return the URL of the next page from a GitHub Link header, if any."""
+    link_header = headers.get("Link", "")
+    match = NEXT_LINK_PATTERN.search(link_header)
+    return match.group(1) if match else None
+
+
+def fetch_all_pages(path):
+    """Read every page of a paginated GitHub list endpoint."""
+    url = API_ROOT + path
+    items = []
+    seen_urls = set()
+    while url is not None:
+        if not url.startswith(API_ROOT + "/"):
+            raise GitHubError("GitHub sent an unexpected next-page link.")
+        if url in seen_urls:
+            raise GitHubError("GitHub sent the same page link twice.")
+        seen_urls.add(url)
+
+        page, headers = github_get_page(url)
+        if not isinstance(page, list):
+            raise GitHubError("GitHub sent a page that was not a list.")
+        items.extend(page)
+        url = next_page_url(headers)
+    return items
+
+
 def fetch_repo(owner, repo):
-    """Fetch the repository so we can check whether it is archived or private."""
+    """Fetch the repository so we can check its state."""
     path = f"/repos/{quote(owner, safe='')}/{quote(repo, safe='')}"
     repository = github_get(path)
     if not isinstance(repository, dict):
@@ -139,6 +182,19 @@ def fetch_issue(owner, repo, number):
             "Please use the link of the issue it is meant to fix."
         )
     return issue
+
+
+def fetch_timeline(owner, repo, number):
+    """Read every timeline page for an issue."""
+    path = (
+        f"/repos/{quote(owner, safe='')}/{quote(repo, safe='')}"
+        f"/issues/{number}/timeline?per_page=100"
+    )
+    events = fetch_all_pages(path)
+    for event in events:
+        if not isinstance(event, dict) or not isinstance(event.get("event"), str):
+            raise GitHubError("GitHub sent a timeline entry the tool could not read.")
+    return events
 
 
 def assignee_names(issue):
@@ -175,8 +231,8 @@ def basic_verdict(repository, issue):
         return ("Don't start", [reason], DONT_START_NEXT_STEP)
 
     if repository.get("private") is True:
-        reason = "The repository is private, so this is not a public opportunity."
-        return ("Don't start", [reason], DONT_START_NEXT_STEP)
+        reason = "This repository is private. This tool is meant for public projects."
+        return ("Not sure", [reason], PUBLIC_ONLY_NEXT_STEP)
 
     names = assignee_names(issue) or []
     if names:
@@ -202,6 +258,114 @@ def basic_gaps(repository, issue):
     if assignee_names(issue) is None:
         gaps.append("The assignee list is missing or not recognised.")
     return gaps
+
+
+def pull_request_from_event(event):
+    """Return pull request details from a cross-referenced event, or None."""
+    if event.get("event") != "cross-referenced":
+        return None
+    source = event.get("source")
+    source_issue = source.get("issue") if isinstance(source, dict) else None
+    if not isinstance(source_issue, dict) or "pull_request" not in source_issue:
+        return None
+
+    number = source_issue.get("number")
+    url = source_issue.get("html_url")
+    pr_data = source_issue.get("pull_request")
+    state = source_issue.get("state")
+    status = "unknown"
+    if isinstance(pr_data, dict) and "merged_at" in pr_data:
+        merged_at = pr_data.get("merged_at")
+        if isinstance(merged_at, str) and merged_at:
+            status = "merged"
+        elif merged_at is None and state == "open":
+            status = "open"
+        elif merged_at is None and state == "closed":
+            status = "closed"
+
+    return {
+        "number": number if isinstance(number, int) else None,
+        "url": url if isinstance(url, str) else None,
+        "state": status,
+    }
+
+
+def pull_request_signals(events):
+    """Group unique referenced pull requests by state.
+
+    Also return whether the timeline has a link event whose PR REST cannot identify.
+    """
+    signals = {"open": [], "merged": [], "closed": [], "unknown": []}
+    seen = set()
+    unknown_link = False
+
+    for event in events:
+        if event["event"] in ("connected", "disconnected"):
+            unknown_link = True
+            continue
+        pull_request = pull_request_from_event(event)
+        if pull_request is None:
+            continue
+        key = (pull_request["url"], pull_request["number"])
+        if key != (None, None):
+            if key in seen:
+                continue
+            seen.add(key)
+        signals[pull_request["state"]].append(pull_request)
+
+    return signals, unknown_link
+
+
+def pull_request_label(pull_request):
+    """Return a short name for a pull request."""
+    number = pull_request["number"]
+    if number is not None:
+        return f"Pull request #{number}"
+    return "A pull request"
+
+
+def pull_request_reason(pull_request, kind):
+    """Explain one pull request signal in plain English."""
+    label = pull_request_label(pull_request)
+    url = pull_request["url"]
+    if kind == "open":
+        text = f"{label} is open and references this issue"
+    elif kind == "merged":
+        text = f"{label} was merged and references this issue"
+    elif kind == "closed":
+        text = (
+            f"{label} was closed without merging. "
+            "Read why it was closed before starting"
+        )
+    else:
+        text = f"{label} references this issue, but its state could not be read"
+    return f"{text}: {url}" if url else f"{text}."
+
+
+def pull_request_verdict(signals, unknown_link):
+    """Return a verdict from PR signals, or None if there are no PR signals."""
+    active = signals["open"] + signals["merged"]
+    if active:
+        reasons = []
+        for pull_request in signals["open"]:
+            reasons.append(pull_request_reason(pull_request, "open"))
+        for pull_request in signals["merged"]:
+            reasons.append(pull_request_reason(pull_request, "merged"))
+        return ("Taken", reasons, TAKEN_NEXT_STEP)
+
+    reasons = []
+    for pull_request in signals["closed"]:
+        reasons.append(pull_request_reason(pull_request, "closed"))
+    for pull_request in signals["unknown"]:
+        reasons.append(pull_request_reason(pull_request, "unknown"))
+    if unknown_link:
+        reasons.append(
+            "GitHub shows that something was linked to this issue, but the REST "
+            "timeline does not say which pull request it is or whether it is still open."
+        )
+    if reasons:
+        return ("Not sure", reasons, PR_NOT_SURE_NEXT_STEP)
+    return None
 
 
 def show_issue(owner, repo, issue, repository):
@@ -231,7 +395,7 @@ def show_issue(owner, repo, issue, repository):
 
 
 def show_result(verdict, reasons, next_step):
-    """Print a verdict that the basic checks have already settled."""
+    """Print a verdict with its reasons and next step."""
     print()
     print(f"Verdict: {verdict}")
     print("Reasons:")
@@ -240,14 +404,16 @@ def show_result(verdict, reasons, next_step):
     print(f"Next step: {next_step}")
 
 
-def show_incomplete(gaps):
+def show_incomplete(gaps, events_checked=None):
     """Say clearly that the tool cannot give a final answer yet."""
     print()
     print("Verdict: Checks are incomplete")
     print("Reasons:")
     for gap in gaps:
         print(f"- {gap}")
-    print("- Comments and linked pull requests have not been checked yet.")
+    if events_checked is not None:
+        print(f"- Timeline events checked: {events_checked}")
+    print("- Comments have not been checked yet.")
     print(
         "Next step: Do not treat this issue as free yet. "
         "Wait for the remaining checks or check the issue page yourself."
@@ -267,11 +433,25 @@ def main():
         return 1
 
     show_issue(owner, repo, issue, repository)
+
     result = basic_verdict(repository, issue)
     if result is not None:
         show_result(*result)
+        return 0
+
+    try:
+        events = fetch_timeline(owner, repo, number)
+    except GitHubError as error:
+        reason = f"The linked pull request check could not be completed: {error}"
+        show_result("Not sure", [reason], TIMELINE_ERROR_NEXT_STEP)
+        return 0
+
+    signals, unknown_link = pull_request_signals(events)
+    result = pull_request_verdict(signals, unknown_link)
+    if result is not None:
+        show_result(*result)
     else:
-        show_incomplete(basic_gaps(repository, issue))
+        show_incomplete(basic_gaps(repository, issue), len(events))
     return 0
 
 
