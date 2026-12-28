@@ -1,14 +1,14 @@
 """Check whether a GitHub issue is free to work on.
 
-Step 3: read all timeline pages and check linked pull requests.
-Comments and the remaining verdict rules come in later steps.
+Step 4: read comments, detect claims and maintainer replies, and apply the
+full verdict rules. The tool never posts comments or changes anything on GitHub.
 """
 
 import json
 import os
 import re
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
 from urllib.request import Request, urlopen
@@ -21,19 +21,83 @@ NUMBER_PATTERN = re.compile(r"[0-9]+")
 NEXT_LINK_PATTERN = re.compile(r'<([^>]+)>\s*;\s*rel="next"')
 LINK_EXAMPLE = "https://github.com/owner/repo/issues/42"
 
+CLAIM_AGE_DAYS = 14
+MAINTAINER_ROLES = {"OWNER", "MEMBER", "COLLABORATOR"}
+
+CLAIM_PATTERNS = [
+    re.compile(
+        r"\b(?:"
+        r"i(?:'d| would)(?:\s+(?:like|love))?\s+to|"
+        r"i(?:'m| am|'d be| would be)\s+(?:happy|glad)\s+to|"
+        r"i\s+want\s+to|i\s+wanna|i(?:'ll| will)|i\s+can|i\s+could|"
+        r"i(?:'m| am)\s+going\s+to"
+        r")\s+(?:work\s+on|fix|handle|tackle|solve|implement|"
+        r"take\s+(?:this|it|on|over)|try\s+(?:this|it)|"
+        r"be\s+assigned|get\s+assigned)\b"
+    ),
+    re.compile(
+        r"\bi(?:'m| am)\s+(?:working\s+on|fixing|handling|tackling|"
+        r"solving|implementing|taking\s+(?:this|it|on|over)|on\s+it)\b"
+    ),
+    re.compile(
+        r"\b(?:can|could|may)\s+i\s+(?:work\s+on|fix|handle|tackle|"
+        r"solve|implement|try\s+(?:this|it)|take\s+(?:this|it|on|over)|"
+        r"be\s+assigned|get\s+assigned)\b"
+    ),
+    re.compile(r"\b(?:please|kindly)\s+assign\s+(?:me|this|it)\b"),
+    re.compile(
+        r"\b(?:can|could|would|will)\s+you\s+(?:please\s+)?"
+        r"assign\s+(?:me|this|it)\b"
+    ),
+    re.compile(
+        r"\bassign\s+(?:me|this\s+issue|this\s+to\s+me|it\s+to\s+me)\b"
+    ),
+    re.compile(r"\bput\s+me\s+down\s+for\b"),
+    re.compile(
+        r"\bi(?:'m| am|'d be| would be)\s+interested\s+in\s+"
+        r"(?:working\s+on|taking(?:\s+(?:this|it|on))?|fixing|handling|"
+        r"solving|implementing)\b"
+    ),
+    re.compile(
+        r"\blet\s+me\s+(?:work\s+on|fix|handle|tackle|solve|implement|"
+        r"take\s+(?:this|it|on|over))\b"
+    ),
+]
+
 DONT_START_NEXT_STEP = "Find another open issue in an active public repository."
 TAKEN_NEXT_STEP = (
     "Do not start work unless a maintainer says the issue is free. "
     "Look for another issue."
 )
-PUBLIC_ONLY_NEXT_STEP = "Use an issue in a public repository."
-PR_NOT_SURE_NEXT_STEP = (
-    "Read the pull request discussion, then ask a maintainer before starting. "
-    "Also check the Development section on the issue page."
+PROBABLY_TAKEN_NEXT_STEP = (
+    "Wait unless a maintainer confirms the issue is free. "
+    "Look for another issue in the meantime."
 )
-TIMELINE_ERROR_NEXT_STEP = (
+PUBLIC_ONLY_NEXT_STEP = "Use an issue in a public repository."
+NOT_SURE_NEXT_STEP = (
+    "Do not start yet. Read the issue and comments, ask a maintainer before "
+    "starting, and check the Development section on the issue page."
+)
+CHECK_ERROR_NEXT_STEP = (
     "Try again later, or check the issue page yourself and ask a maintainer "
     "before starting."
+)
+LOOKS_FREE_REASONS = [
+    "The issue is open, unassigned, not locked, and no pull requests or work claims were found.",
+    "Every check completed with no missing data.",
+]
+LOOKS_FREE_NEXT_STEP = (
+    "Check the Development section on the issue page and read recent comments "
+    "yourself. Ask a maintainer if you can work on it before investing time; "
+    "'Looks free' means no blockers were found, not a guarantee."
+)
+DEFAULT_SUGGESTED_COMMENT = (
+    "Hi! Is this issue still available for someone to work on? "
+    "I wanted to check before starting."
+)
+OLD_CLAIM_SUGGESTED_COMMENT = (
+    "Hi! Is this issue still available? I saw an earlier comment about "
+    "working on it. Is that still current?"
 )
 
 
@@ -197,6 +261,161 @@ def fetch_timeline(owner, repo, number):
     return events
 
 
+def fetch_comments(owner, repo, number):
+    """Read every comment page for an issue."""
+    path = (
+        f"/repos/{quote(owner, safe='')}/{quote(repo, safe='')}"
+        f"/issues/{number}/comments?per_page=100"
+    )
+    comments = fetch_all_pages(path)
+    for comment in comments:
+        if not isinstance(comment, dict):
+            raise GitHubError("GitHub sent a comment the tool could not read.")
+    return comments
+
+
+def parse_comment_time(value):
+    """Return a UTC datetime for a GitHub timestamp, or None if unreadable."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def is_claim(body):
+    """Return True for a clear request to work on the issue."""
+    text = body.replace("\u2019", "'").lower()
+    return any(pattern.search(text) for pattern in CLAIM_PATTERNS)
+
+
+def comment_details(comment):
+    """Return the comment fields we need, or None if something is missing."""
+    if not isinstance(comment, dict):
+        return None
+    body = comment.get("body")
+    created_at = parse_comment_time(comment.get("created_at"))
+    association = comment.get("author_association")
+    user = comment.get("user")
+    login = user.get("login") if isinstance(user, dict) else None
+    user_type = user.get("type") if isinstance(user, dict) else None
+    if not isinstance(body, str) or created_at is None:
+        return None
+    if not isinstance(login, str) or not login or not isinstance(user_type, str):
+        return None
+    if not isinstance(association, str) or not association:
+        return None
+    is_bot = user_type.lower() == "bot" or login.lower().endswith("[bot]")
+    return {
+        "login": login,
+        "is_bot": is_bot,
+        "is_maintainer": association.upper() in MAINTAINER_ROLES,
+        "created_at": created_at,
+        "body": body,
+    }
+
+
+def later_maintainer_reply(claim_index, parsed_comments):
+    """Return the first non-bot maintainer comment made after this claim."""
+    claim_time = parsed_comments[claim_index]["created_at"]
+    for index, comment in enumerate(parsed_comments):
+        if comment is None or comment["is_bot"] or not comment["is_maintainer"]:
+            continue
+        if comment["created_at"] > claim_time:
+            return comment
+        if comment["created_at"] == claim_time and index > claim_index:
+            return comment
+    return None
+
+
+def analyze_comments(comments, now):
+    """Group non-bot claims into recent, answered old, and unanswered old."""
+    parsed = []
+    unreadable = False
+    for comment in comments:
+        details = comment_details(comment)
+        if details is None:
+            unreadable = True
+        parsed.append(details)
+
+    recent, answered, unanswered = [], [], []
+    for index, comment in enumerate(parsed):
+        if comment is None or comment["is_bot"] or not is_claim(comment["body"]):
+            continue
+        age = now - comment["created_at"]
+        if age <= timedelta(days=CLAIM_AGE_DAYS):
+            recent.append(comment)
+            continue
+        reply = later_maintainer_reply(index, parsed)
+        if reply is None:
+            unanswered.append(comment)
+        else:
+            answered.append((comment, reply))
+
+    return {
+        "recent": recent,
+        "answered": answered,
+        "unanswered": unanswered,
+        "unreadable": unreadable,
+    }
+
+
+def claim_age_text(created_at, now):
+    """Describe how long ago a claim was made."""
+    days = (now - created_at).days
+    if days <= 0:
+        return "today"
+    if days == 1:
+        return "1 day ago"
+    return f"{days} days ago"
+
+
+def comment_reasons(signals, now):
+    """Build plain-English claim reasons from the comment signals."""
+    probably = []
+    for claim in signals["recent"]:
+        when = claim_age_text(claim["created_at"], now)
+        probably.append(
+            f"@{claim['login']} asked to work on this {when} "
+            f"(within the last {CLAIM_AGE_DAYS} days)."
+        )
+    for claim, reply in signals["answered"]:
+        when = claim_age_text(claim["created_at"], now)
+        probably.append(
+            f"@{claim['login']} asked to work on this {when}, and "
+            f"@{reply['login']} (a maintainer) commented afterwards."
+        )
+
+    not_sure = []
+    for claim in signals["unanswered"]:
+        when = claim_age_text(claim["created_at"], now)
+        not_sure.append(
+            f"@{claim['login']} asked to work on this {when}, and no "
+            "maintainer has commented since."
+        )
+    if signals["unreadable"]:
+        not_sure.append(
+            "Some comment data was missing or could not be read, so the "
+            "comments check is incomplete."
+        )
+    return probably, not_sure
+
+
+def evaluate_comments(comments, now):
+    """Return (verdict, reasons, has_unanswered_claim) from comments."""
+    signals = analyze_comments(comments, now)
+    probably, not_sure = comment_reasons(signals, now)
+    if probably:
+        return "Probably taken", probably, False
+    if not_sure:
+        return "Not sure", not_sure, bool(signals["unanswered"])
+    return None, [], False
+
+
 def assignee_names(issue):
     """Return assigned usernames, or None if the assignee data is unusable."""
     assignees = issue.get("assignees")
@@ -257,7 +476,16 @@ def basic_gaps(repository, issue):
         gaps.append("The repository's private status is missing or not recognised.")
     if assignee_names(issue) is None:
         gaps.append("The assignee list is missing or not recognised.")
+    if not isinstance(issue.get("locked"), bool):
+        gaps.append("The issue's locked status is missing or not recognised.")
     return gaps
+
+
+def locked_reasons(issue):
+    """Return a Not sure reason if the issue is locked."""
+    if issue.get("locked") is True:
+        return ["The issue is locked, so new comments are turned off."]
+    return []
 
 
 def pull_request_from_event(event):
@@ -291,18 +519,27 @@ def pull_request_from_event(event):
 
 
 def pull_request_signals(events):
-    """Group unique referenced pull requests by state.
-
-    Also return whether the timeline has a link event whose PR REST cannot identify.
-    """
+    """Group referenced pull requests, unknown links, and timeline gaps."""
     signals = {"open": [], "merged": [], "closed": [], "unknown": []}
     seen = set()
     unknown_link = False
+    gaps = []
 
     for event in events:
         if event["event"] in ("connected", "disconnected"):
             unknown_link = True
             continue
+        if event["event"] == "cross-referenced":
+            source = event.get("source")
+            source_issue = source.get("issue") if isinstance(source, dict) else None
+            if not isinstance(source_issue, dict):
+                gap = (
+                    "A timeline cross-reference entry was missing its details, "
+                    "so the pull request check is incomplete."
+                )
+                if gap not in gaps:
+                    gaps.append(gap)
+                continue
         pull_request = pull_request_from_event(event)
         if pull_request is None:
             continue
@@ -313,7 +550,7 @@ def pull_request_signals(events):
             seen.add(key)
         signals[pull_request["state"]].append(pull_request)
 
-    return signals, unknown_link
+    return signals, unknown_link, gaps
 
 
 def pull_request_label(pull_request):
@@ -342,17 +579,18 @@ def pull_request_reason(pull_request, kind):
     return f"{text}: {url}" if url else f"{text}."
 
 
-def pull_request_verdict(signals, unknown_link):
-    """Return a verdict from PR signals, or None if there are no PR signals."""
-    active = signals["open"] + signals["merged"]
-    if active:
-        reasons = []
-        for pull_request in signals["open"]:
-            reasons.append(pull_request_reason(pull_request, "open"))
-        for pull_request in signals["merged"]:
-            reasons.append(pull_request_reason(pull_request, "merged"))
-        return ("Taken", reasons, TAKEN_NEXT_STEP)
+def active_pull_request_reasons(signals):
+    """Explain open or merged pull requests that block starting."""
+    reasons = []
+    for pull_request in signals["open"]:
+        reasons.append(pull_request_reason(pull_request, "open"))
+    for pull_request in signals["merged"]:
+        reasons.append(pull_request_reason(pull_request, "merged"))
+    return reasons
 
+
+def unclear_pull_request_reasons(signals, unknown_link):
+    """Explain pull request signals that make the answer Not sure."""
     reasons = []
     for pull_request in signals["closed"]:
         reasons.append(pull_request_reason(pull_request, "closed"))
@@ -363,9 +601,7 @@ def pull_request_verdict(signals, unknown_link):
             "GitHub shows that something was linked to this issue, but the REST "
             "timeline does not say which pull request it is or whether it is still open."
         )
-    if reasons:
-        return ("Not sure", reasons, PR_NOT_SURE_NEXT_STEP)
-    return None
+    return reasons
 
 
 def show_issue(owner, repo, issue, repository):
@@ -394,30 +630,18 @@ def show_issue(owner, repo, issue, repository):
     print(f"Comments: {issue.get('comments', 'unknown')}")
 
 
-def show_result(verdict, reasons, next_step):
-    """Print a verdict with its reasons and next step."""
+def show_result(verdict, reasons, next_step, suggestion=None):
+    """Print a verdict with its reasons, next step, and any suggested comment."""
     print()
     print(f"Verdict: {verdict}")
     print("Reasons:")
     for reason in reasons:
         print(f"- {reason}")
     print(f"Next step: {next_step}")
-
-
-def show_incomplete(gaps, events_checked=None):
-    """Say clearly that the tool cannot give a final answer yet."""
-    print()
-    print("Verdict: Checks are incomplete")
-    print("Reasons:")
-    for gap in gaps:
-        print(f"- {gap}")
-    if events_checked is not None:
-        print(f"- Timeline events checked: {events_checked}")
-    print("- Comments have not been checked yet.")
-    print(
-        "Next step: Do not treat this issue as free yet. "
-        "Wait for the remaining checks or check the issue page yourself."
-    )
+    if verdict == "Not sure":
+        comment = suggestion or DEFAULT_SUGGESTED_COMMENT
+        print("Suggested comment to post yourself (the tool will not post it):")
+        print(f'"{comment}"')
 
 
 def main():
@@ -443,15 +667,51 @@ def main():
         events = fetch_timeline(owner, repo, number)
     except GitHubError as error:
         reason = f"The linked pull request check could not be completed: {error}"
-        show_result("Not sure", [reason], TIMELINE_ERROR_NEXT_STEP)
+        reasons = [reason] + basic_gaps(repository, issue) + locked_reasons(issue)
+        show_result("Not sure", reasons, CHECK_ERROR_NEXT_STEP)
         return 0
 
-    signals, unknown_link = pull_request_signals(events)
-    result = pull_request_verdict(signals, unknown_link)
-    if result is not None:
-        show_result(*result)
-    else:
-        show_incomplete(basic_gaps(repository, issue), len(events))
+    signals, unknown_link, timeline_gaps = pull_request_signals(events)
+    taken_reasons = active_pull_request_reasons(signals)
+    if taken_reasons:
+        show_result("Taken", taken_reasons, TAKEN_NEXT_STEP)
+        return 0
+
+    try:
+        comments = fetch_comments(owner, repo, number)
+    except GitHubError as error:
+        comment_error = f"The comment check could not be completed: {error}"
+        reasons = (
+            unclear_pull_request_reasons(signals, unknown_link)
+            + timeline_gaps
+            + basic_gaps(repository, issue)
+            + locked_reasons(issue)
+            + [comment_error]
+        )
+        show_result("Not sure", reasons, CHECK_ERROR_NEXT_STEP)
+        return 0
+
+    now = datetime.now(timezone.utc)
+    comment_verdict, comment_messages, unanswered_claim = evaluate_comments(
+        comments, now
+    )
+    if comment_verdict == "Probably taken":
+        show_result("Probably taken", comment_messages, PROBABLY_TAKEN_NEXT_STEP)
+        return 0
+
+    not_sure_reasons = (
+        unclear_pull_request_reasons(signals, unknown_link)
+        + timeline_gaps
+        + basic_gaps(repository, issue)
+        + locked_reasons(issue)
+        + comment_messages
+    )
+    if not_sure_reasons:
+        suggestion = OLD_CLAIM_SUGGESTED_COMMENT if unanswered_claim else None
+        show_result("Not sure", not_sure_reasons, NOT_SURE_NEXT_STEP, suggestion)
+        return 0
+
+    show_result("Looks free", LOOKS_FREE_REASONS, LOOKS_FREE_NEXT_STEP)
     return 0
 
 
